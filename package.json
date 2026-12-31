@@ -1,7 +1,7 @@
 {
   "name": "wordfold",
-  "version": "0.3.0",
-  "description": "Bounded-memory docx streaming reader/writer with format-preserving template rendering, automatic part splitting, manifest and lossless merge.",
+  "version": "0.4.0",
+  "description": "Bounded-memory docx streaming reader/writer: template rendering (table-row loops, one document per record from Excel/CSV), automatic part splitting, manifest and lossless merge.",
   "type": "module",
   "main": "./src/index.js",
   "exports": {
@@ -19,7 +19,8 @@
   "scripts": {
     "test": "node --test test/*.test.js",
     "bench": "node bench/bench.js",
-    "bench:render": "node bench/render.js"
+    "bench:render": "node bench/render.js",
+    "bench:batch": "node bench/batch.js"
   },
   "keywords": [
     "docx",
@@ -32,7 +33,10 @@
     "ooxml",
     "wordml",
     "docxtemplater",
-    "python-docx"
+    "python-docx",
+    "xlsx",
+    "certificate",
+    "mail-merge"
   ],
   "license": "MIT",
   "engines": {

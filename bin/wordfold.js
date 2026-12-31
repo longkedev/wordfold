@@ -13,6 +13,9 @@ import {
   listTables,
   parseCsv,
   renderTemplate,
+  renderEach,
+  openXlsxTable,
+  detectFormat,
 } from '../src/index.js';
 
 function parseArgs(argv) {
@@ -135,28 +138,101 @@ function jsonlRecordsInput(path) {
   return records();
 }
 
+function loadVars(args) {
+  const hasVars = args['--vars'] !== undefined || args['--vars-file'] !== undefined;
+  if (!hasVars) return null;
+  let vars;
+  try {
+    const text = args['--vars-file'] !== undefined ? readFileSync(resolve(String(args['--vars-file'])), 'utf8') : String(args['--vars'] === true ? '' : args['--vars']);
+    vars = JSON.parse(text);
+  } catch (err) {
+    fail(`cannot parse vars as JSON: ${err.message}`);
+  }
+  if (!vars || typeof vars !== 'object' || Array.isArray(vars)) fail('vars must be a JSON object');
+  return vars;
+}
+
+function dataFormat(path, explicit) {
+  if (explicit) return explicit;
+  const ext = extname(path).toLowerCase();
+  if (ext === '.jsonl' || ext === '.ndjson' || ext === '.json') return 'jsonl';
+  const fmt = detectFormat(path);
+  if (fmt === 'xlsx' || fmt === 'xlsm') return 'xlsx';
+  if (fmt === 'xls' || fmt === 'xlsb' || fmt === 'ods') {
+    fail(`${path} is ${fmt.toUpperCase()}, not .xlsx. Save it as .xlsx in Excel/WPS, or convert: \`soffice --headless --convert-to xlsx --outdir out ${path}\``);
+  }
+  return 'csv';
+}
+
+async function tabularInput(path, args) {
+  const format = dataFormat(path, args['--format']);
+  if (format === 'xlsx') {
+    const sheetArg = args['--sheet'];
+    if (sheetArg === true) fail('--sheet needs a sheet number or name');
+    const sheet = sheetArg === undefined ? 0 : /^\d+$/.test(String(sheetArg)) ? Number(sheetArg) : String(sheetArg);
+    const table = await openXlsxTable(path, { sheet });
+    if (!table.header.length) fail(`sheet "${table.sheet}" has no rows; the first row must be a header`);
+    return { format, header: table.header, rows: table.rows, sheet: table.sheet };
+  }
+  if (format === 'jsonl') {
+    return { format, header: null, rows: jsonlRecordsInput(path), sheet: null };
+  }
+  if (format !== 'csv') fail('--format must be csv, jsonl or xlsx');
+  const ext = extname(path).toLowerCase();
+  const delimiter = args['--delimiter'] || (ext === '.tsv' ? '\t' : ',');
+  const source = await csvInput(path, delimiter, true);
+  if (!source.header) fail('csv input needs a header row (placeholders match column names)');
+  return { format, header: source.header, rows: source.rows, sheet: null };
+}
+
+async function cmdRenderEach(args) {
+  const template = args[0];
+  const input = args[1];
+  const outDir = args['--out-dir'];
+  if (!template || !input || !outDir || outDir === true) {
+    fail('usage: wordfold render-each <template.docx> <data.xlsx|data.csv|data.jsonl> --out-dir <dir> [--name "证书-\${name}.docx"] [--sheet NAME|N] [--vars JSON | --vars-file file] [--strict] [--skip-errors] [--no-overwrite] [--no-manifest] [--delimiter ,]');
+  }
+  if (!existsSync(template)) fail(`template not found: ${template}`);
+  if (!existsSync(input)) fail(`input not found: ${input}`);
+  if (args['--name'] === true) fail('--name needs a pattern, e.g. --name "证书-\${name}.docx"');
+  const vars = loadVars(args);
+  const source = await tabularInput(input, args);
+  const options = {
+    outDir: resolve(outDir),
+    name: args['--name'],
+    columns: source.format === 'jsonl' ? undefined : source.header,
+    vars,
+    strict: args['--strict'] === true,
+    skipErrors: args['--skip-errors'] === true,
+    overwrite: args['--no-overwrite'] !== true,
+    manifest: args['--no-manifest'] !== true,
+    level: Number(args['--level'] || 1),
+  };
+  const t0 = Date.now();
+  const result = await renderEach(template, source.rows, options);
+  const seconds = ((Date.now() - t0) / 1000).toFixed(2);
+  console.log(`documents : ${result.count}`);
+  console.log(`fields    : ${result.fields.join(', ')}`);
+  console.log(`out dir   : ${result.outDir}`);
+  if (result.manifest) console.log(`manifest  : ${result.manifest}`);
+  for (const failure of result.errors.slice(0, 20)) console.error(`FAIL record ${failure.index}: ${failure.error.message}`);
+  if (result.errors.length > 20) console.error(`... and ${result.errors.length - 20} more`);
+  if (result.errors.length) console.log(`failed    : ${result.errors.length}`);
+  console.log(`elapsed   : ${seconds}s`);
+  if (result.errors.length) process.exitCode = 1;
+}
+
 async function cmdRender(args) {
   const template = args[0];
   const input = args[1];
   const out = args['--out'];
   const hasVars = args['--vars'] !== undefined || args['--vars-file'] !== undefined;
-  if (!template || !out || (!input && !hasVars)) {
-    fail('usage: wordfold render <template.docx> [data.csv|data.jsonl] --out <file.docx> [--row N] [--vars JSON | --vars-file file] [--table N] [--strict] [--delimiter ,]');
+  if (!template || !out || out === true || (!input && !hasVars)) {
+    fail('usage: wordfold render <template.docx> [data.xlsx|data.csv|data.jsonl] --out <file.docx> [--row N] [--vars JSON | --vars-file file] [--table N] [--sheet NAME|N] [--strict] [--delimiter ,]');
   }
   if (!existsSync(template)) fail(`template not found: ${template}`);
   if (input && !existsSync(input)) fail(`input not found: ${input}`);
-  let vars = null;
-  if (hasVars) {
-    try {
-      const text = args['--vars-file'] !== undefined ? readFileSync(resolve(String(args['--vars-file'])), 'utf8') : String(args['--vars'] === true ? '' : args['--vars']);
-      vars = JSON.parse(text);
-    } catch (err) {
-      fail(`cannot parse vars as JSON: ${err.message}`);
-    }
-    if (!vars || typeof vars !== 'object' || Array.isArray(vars)) fail('vars must be a JSON object');
-  }
-  const ext = input ? extname(input).toLowerCase() : '';
-  const format = args['--format'] || (ext === '.jsonl' || ext === '.ndjson' ? 'jsonl' : 'csv');
+  const vars = loadVars(args);
   const table = args['--table'] !== undefined ? Number(args['--table']) : undefined;
   if (table !== undefined && (!Number.isInteger(table) || table < 0)) fail('--table must be a non-negative integer');
   const row = args['--row'] !== undefined ? Number(args['--row']) : undefined;
@@ -174,13 +250,9 @@ async function cmdRender(args) {
   let result;
   if (!input) {
     result = await renderTemplate(template, [], options);
-  } else if (format === 'csv') {
-    const delimiter = args['--delimiter'] || (ext === '.tsv' ? '\t' : ',');
-    const source = await csvInput(input, delimiter, true);
-    if (!source.header) fail('csv input needs a header row (placeholders match column names)');
-    result = await renderTemplate(template, source.rows, { ...options, columns: source.header });
   } else {
-    result = await renderTemplate(template, jsonlRecordsInput(input), options);
+    const source = await tabularInput(input, args);
+    result = await renderTemplate(template, source.rows, source.header ? { ...options, columns: source.header } : options);
   }
   const seconds = ((Date.now() - t0) / 1000).toFixed(2);
   console.log(`rows      : ${result.rows}`);
@@ -285,6 +357,9 @@ switch (command) {
   case 'render':
     await cmdRender({ ...flags, 0: rest[0], 1: rest[1] }).catch((err) => fail(err.message));
     break;
+  case 'render-each':
+    await cmdRenderEach({ ...flags, 0: rest[0], 1: rest[1] }).catch((err) => fail(err.message));
+    break;
   case 'read':
     await cmdRead({ ...flags, 0: rest[0] }).catch((err) => fail(err.message));
     break;
@@ -302,7 +377,8 @@ switch (command) {
 
 usage:
   wordfold split <input.csv|input.jsonl> [--out dir] [--rows-per-file N] [--title T] [--part-heading "Part {n}"] [--no-header]
-  wordfold render <template.docx> [data.csv|data.jsonl] --out <file.docx> [--row N] [--vars JSON | --vars-file file] [--table N] [--strict] [--delimiter ,]
+  wordfold render <template.docx> [data.xlsx|data.csv|data.jsonl] --out <file.docx> [--row N] [--vars JSON | --vars-file file] [--table N] [--sheet NAME|N] [--strict] [--delimiter ,]
+  wordfold render-each <template.docx> <data.xlsx|data.csv|data.jsonl> --out-dir dir [--name "证书-\${name}.docx"] [--sheet NAME|N] [--vars JSON | --vars-file file] [--strict] [--skip-errors] [--no-overwrite] [--no-manifest]
   wordfold read <file.docx> [--table N] [--limit N] [--text]
   wordfold tables <file.docx>
   wordfold merge <manifest.json> <out.docx> [--no-page-break]

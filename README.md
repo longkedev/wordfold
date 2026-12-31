@@ -1,6 +1,6 @@
 # wordfold
 
-Bounded-memory **.docx streaming** for Node.js: write huge Word documents (hundreds of thousands of table rows) without the process growing, read any `.docx` back as a stream of paragraphs and table rows, **render a designed Word template with format fidelity** (clone the placeholder table row per dataset record, fill `${field}` scalars in body, headers and footers in place, copy every other package part byte-for-byte), **split** a large document set into parts with a manifest, and **merge** the parts back — all with flat memory.
+Bounded-memory **.docx streaming** for Node.js: write huge Word documents (hundreds of thousands of table rows) without the process growing, read any `.docx` back as a stream of paragraphs and table rows, **render a designed Word template with format fidelity** (clone the placeholder table row per dataset record, fill `${field}` scalars in body, headers and footers in place, copy every other package part byte-for-byte), **batch-print certificates** — one complete `.docx` per record straight from an Excel `.xlsx`/CSV/JSONL list — **split** a large document set into parts with a manifest, and **merge** the parts back, all with flat memory.
 
 > The pain it targets: generating / importing very large Word reports without OOM, and without a human manually cutting the data into several `.docx` files and stitching them back together.
 >
@@ -104,6 +104,19 @@ const summary = await renderTemplate('./invoice-template.docx', records, {
 // summary: { rows, placeholders, table, bytes, sha256, file }
 ```
 
+```js
+import { openXlsxTable, renderEach } from 'wordfold';
+
+// One certificate per winner: every record renders the whole template into its own .docx.
+const winners = await openXlsxTable('./获奖名单.xlsx'); // first non-blank row = header
+const batch = await renderEach('./certificate-template.docx', winners.rows, {
+  outDir: './certificates',
+  columns: winners.header,
+  name: '证书-${cert_no}-${name}.docx',
+});
+// batch.count, batch.files, batch.errors, batch.manifest
+```
+
 ```bash
 wordfold split big.csv --out ./out --rows-per-file 50000 --title "Q4 report"
 wordfold verify ./out/manifest.json
@@ -111,6 +124,7 @@ wordfold tables ./out/part-0001.docx
 wordfold read ./out/part-0001.docx --table 0 --limit 5
 wordfold merge ./out/manifest.json ./merged.docx
 wordfold render invoice-template.docx orders.csv --out invoice.docx
+wordfold render-each certificate-template.docx 获奖名单.xlsx --out-dir ./certificates --name '证书-${cert_no}-${name}.docx'
 ```
 
 ## Usage
@@ -405,7 +419,96 @@ Rule 3 means an invoice whose title row reads `明细表 ${period}` and whose su
 
 Compared with PHPWord's `cloneRow()`: no row count up front, no `${field#1}…${field#N}` second pass, no whole-document string in memory, it works on any table row regardless of how Word split the runs, and scalars in headers/footers/summary rows are filled too. Compared with docxtemplater / python-docx-template: one loop row per document and no conditionals, nested loops, filters or per-cell rich values (see limitations).
 
-### 7. Errors and unsupported formats
+### 7. Batch: one complete document per record (certificates from an Excel list)
+
+Certificate and award-letter printing is the reverse of a row loop: you have **one designed document** (A4 landscape, page border, logo, seal image, title, signature area) and an Excel list of winners. Every winner needs **their own `.docx`**, same layout, their own `${name}`, `${award}`, `${cert_no}`, `${date}`.
+
+`renderEach()` renders the whole template for every record and writes one file per record. Placeholders anywhere — body paragraphs, table cells, headers, footers, footnotes, endnotes — are ordinary fields taken from that record, then from `vars`. There is **no row loop**: a placeholder inside a layout-table cell such as `指导老师：${teacher}` is simply filled, never cloned.
+
+```js
+import { openXlsxTable, renderEach } from 'wordfold';
+
+const winners = await openXlsxTable('./获奖名单.xlsx');   // first non-blank row = header
+const result = await renderEach('./certificate-template.docx', winners.rows, {
+  outDir: './certificates',
+  columns: winners.header,                 // required when records are arrays (xlsx/csv rows)
+  name: '证书-${cert_no}-${name}.docx',     // pattern string or (record, index) => name
+  // vars: { issuer: '某某教育基金会' },      // fallback for blank / missing record fields
+  // strict: true,                          // every placeholder must have a non-empty value
+  // skipErrors: true,                      // keep good documents, report failures in result.errors
+});
+// result.count, result.files[{ index, name, file, bytes, sha256, values }], result.errors, result.manifest
+```
+
+```bash
+wordfold render-each certificate-template.docx 获奖名单.xlsx \
+  --out-dir ./certificates --name '证书-${cert_no}-${name}.docx'
+wordfold render-each certificate-template.docx 获奖名单.xlsx \
+  --out-dir ./certificates --name '证书-${cert_no}-${name}.docx' --strict --skip-errors
+```
+
+**Reading Excel (`.xlsx` / `.xlsm`)**
+
+`openXlsxTable(path, { sheet })` returns `{ sheet, sheets, header, rows }`; `sheet` is a 0-based index or a sheet name (default `0`) and `rows` is an async iterable of string arrays aligned to `header`.
+
+- The first non-blank row is the header; names are trimmed and a blank header cell falls back to its column letter (`A`, `B`, …). Fully blank rows are skipped; values keep their spaces.
+- Cells: shared strings (rich-text runs joined, phonetic `rPh` ignored), inline strings, numbers, booleans (`TRUE` / `FALSE`), error literals (`#N/A`), cached formula results. Dates/times stored as Excel serial numbers are converted: custom formats such as `yyyy"年"m"月"d"日"` → `2026年12月20日`, built-in short date → `2026-12-20`, `h:mm` → `12:00`; both the 1900 and 1904 date systems are handled.
+- Not supported: evaluating formulas (no cached value → `""`), merged-cell geometry, `.xls` / `.xlsb` / `.ods` (rejected with a conversion hint), and number formats other than dates/times — a currency or percent cell yields its raw stored number (e.g. `1234.5`).
+- The same reader feeds `wordfold render …` (the table-row loop) with `--sheet NAME|N`. CSV needs a header row; JSONL rows are objects. `split` still takes CSV/JSONL only.
+
+**File names**
+
+- `name` (CLI `--name`) is a pattern using `${field}` / `{{ field }}`, or a function `(record, index) => string`; default `document-${index}.docx`.
+- `${index}` is 1-based and zero-padded to 4 digits (`0001`) unless the record has its own `index` field.
+- Illegal characters (`\ / : * ? " < > |`, control characters) become `_`; leading dots and `..` are neutralised; Windows reserved names (`CON`, `NUL`, `COM1` …) are prefixed with `_`; base names over 100 characters are cut; `.docx` is appended when missing.
+- Colliding names inside one batch get `-2`, `-3`, …; files are always written directly inside `outDir` (a pattern can never escape it).
+- Existing files are replaced by default; `overwrite: false` / `--no-overwrite` throws `ERR_BATCH_EXISTS` instead.
+
+**Failures**
+
+- Missing field: non-strict writes `""` (a printed certificate must never show `${award}`); `strict: true` throws `ERR_TEMPLATE_MISSING_FIELD` with `err.recordIndex` (0-based) and `err.field`. An empty or whitespace-only cell counts as missing; blank record cells fall back to `vars` first.
+- Fail-fast (default): on any error, every document written by this call and the manifest are removed and the error is rethrown. Pre-existing files that were overwritten are not restored.
+- `skipErrors: true` / `--skip-errors`: keeps the good documents and reports `{ index, file, error: { code, message } }` in `result.errors` and the manifest; the CLI exits `1` if anything failed.
+- A template without any placeholder throws `ERR_NO_TEMPLATE_FIELD`; an unsupported template throws `ERR_UNSUPPORTED_FORMAT` with a conversion hint.
+
+**Manifest** — `outDir/manifest.json` (`manifest: false` / `--no-manifest` to skip; `format: "wordfold-batch/1"`):
+
+```json
+{
+  "format": "wordfold-batch/1",
+  "createdAt": "2026-12-31T17:31:09.003Z",
+  "template": "cert-template.docx",
+  "documents": 3,
+  "fields": ["name", "competition", "award", "teacher", "date", "issuer", "cert_no"],
+  "files": [
+    { "index": 1, "file": "证书-A2026-0001-张伟.docx", "bytes": 69225, "sha256": "…",
+      "values": { "name": "张伟", "award": "一等奖", "cert_no": "A2026-0001", "date": "2026年12月20日" } }
+  ],
+  "errors": []
+}
+```
+
+**How much formatting survives?** The same rule as `renderTemplate()`: every package part without a placeholder is copied byte-for-byte (styles, theme, numbering, images, fonts, settings, document properties); in the parts that hold placeholders (main document, headers, footers, footnotes, endnotes) only the text inside `<w:t>` changes. `renderEach()` reads and compiles the template once, reuses the already-compressed bytes of the unchanged entries, and only renders + compresses the placeholder parts per record — every certificate is laid out exactly like the template.
+
+In `test/batch.test.js` a certificate template (A4 landscape, double gold page border, logo and seal PNGs, red title, red bold name, red bold award, borderless 2×2 signature table whose cells contain placeholders, header and footer) rendered for 3 winners gives:
+
+- entry order identical; of 21 package entries only `word/document.xml` and `word/footer1.xml` differ (the parts that hold placeholders). Logo/seal PNGs, styles, theme, settings are byte-identical.
+- `w:pgBorders`, `w:tblBorders`, both `w:drawing` elements and every `<w:tr>` row are still there; the `<w:rPr>` of the placeholder runs (colour `B31B1E`, bold, size 32/48, letter spacing 60) is untouched.
+- header and footer placeholders resolved, no `${…}` left anywhere, and another winner's name never appears.
+
+**Speed and memory** (same machine as the benchmark below; 44.9 KB certificate template with two images, 1,000-row `.xlsx` list, 7 fields, 1,000 output documents):
+
+| Tool | 1,000 certificates | Peak RSS | Output |
+|---|---:|---:|---:|
+| **wordfold `renderEach`** (CLI, default level 1) | **1.9 s** | **143 MiB** | 67 MB |
+| wordfold `renderEach --level 6` | 3.0 s | 139 MiB | 55 MB |
+| `python-docx` 1.2.0 (re-open template per record, replace, save) | 47.3 s | 288 MiB | 43 MB |
+
+python-docx writes smaller files because it recompresses the whole package (zipfile default level), while wordfold defaults to fast level 1; use `--level 6` for a size closer to the original. `bench/batch.js` renders 1,000 documents from a generated template and reads every one back (1.3 s, 0 mismatches).
+
+**Printing**: each output is a normal `.docx` (the sample template is one A4 landscape page) — print from Word/WPS, or convert the folder to PDF with `soffice --headless --convert-to pdf --outdir ./pdf ./certificates/*.docx` and print/send the PDFs. wordfold does not drive a printer or produce PDF itself.
+
+### 8. Errors and unsupported formats
 
 Reading never trusts the file extension. `detectFormat()` sniffs magic bytes, and zip packages are classified through their contents (`_rels/.rels` target, `[Content_Types]`, ODF `mimetype`):
 
@@ -438,14 +541,28 @@ wordfold split <input.csv|input.jsonl> [options]
   --format csv|jsonl        force input format (default: by extension)
   --level N                 deflate level 0–9 (default 1)
 
-wordfold render <template.docx> [data.csv|data.jsonl] --out <file.docx> [options]
+wordfold render <template.docx> [data.xlsx|data.csv|data.jsonl] --out <file.docx> [options]
   --table N                 table holding the prototype row (default: the table that has one)
   --row N                   0-based row index in that table (header row = 0); overrides auto-selection
+  --sheet NAME|N            xlsx worksheet, index or name (default: first sheet)
   --vars JSON               scalar values for ${field} outside the loop row (body, headers, footers)
   --vars-file file          read the vars JSON object from a file
   --strict                  fail on unknown placeholders / missing record fields (default: leave literal / "")
   --delimiter C             CSV delimiter (default "," or tab for .tsv)
-  --format csv|jsonl        force input format (default: by extension)
+  --format xlsx|csv|jsonl   force input format (default: by extension / magic)
+  --level N                 deflate level 0–9 (default 1)
+
+wordfold render-each <template.docx> <data.xlsx|data.csv|data.jsonl> --out-dir dir [options]
+  --name PATTERN            file name pattern, e.g. "证书-${cert_no}-${name}.docx" (default: document-${index}.docx)
+  --sheet NAME|N            xlsx worksheet, index or name (default: first sheet)
+  --vars JSON               fallback values for blank / missing record fields
+  --vars-file file          read the vars JSON object from a file
+  --strict                  every placeholder must resolve to a non-empty value
+  --skip-errors             keep good documents, report failures in the manifest, exit 1 at the end
+  --no-overwrite            refuse to replace existing files (ERR_BATCH_EXISTS)
+  --no-manifest             do not write outDir/manifest.json
+  --delimiter C             CSV delimiter (default "," or tab for .tsv)
+  --format xlsx|csv|jsonl   force input format (default: by extension / magic)
   --level N                 deflate level 0–9 (default 1)
 
 wordfold read <file.docx> [options]
@@ -506,6 +623,26 @@ import { readBlocks, writeDocx } from 'wordfold';
 await writeDocx(readBlocks('./old.docx'), { out: './clean.docx' });
 ```
 
+**Print certificates from an Excel list (one `.docx` per winner):**
+
+```bash
+# 1. design cert-template.docx in Word: ${name}, ${award}, ${cert_no}, ${date} anywhere, incl. headers/footers
+# 2. 获奖名单.xlsx: first row = column names
+wordfold render-each cert-template.docx 获奖名单.xlsx \
+  --out-dir ./certificates --name '${cert_no}-${name}.docx' --strict --skip-errors
+# 3. optional: turn the folder into PDFs for printing
+soffice --headless --convert-to pdf --outdir ./pdf ./certificates/*.docx
+```
+
+```js
+import { openXlsxTable, renderEach } from 'wordfold';
+const list = await openXlsxTable('./获奖名单.xlsx', { sheet: '获奖名单' });
+const res = await renderEach('./cert-template.docx', list.rows, {
+  outDir: './certificates', columns: list.header, name: '${cert_no}-${name}.docx', strict: true,
+});
+if (res.errors.length) console.error('not printed:', res.errors.map((e) => e.index));
+```
+
 **Split, distribute 20 parts to 20 workers, re-import in any order:** each worker owns `manifest.parts[i]`; `importSet` is the ordered view; `locateRow` maps any global index back to the worker/part.
 
 **Tune memory:** the writer flushes when its XML buffer reaches 256 KB; the reader's queue holds at most `highWater` (default 4000) events. On very large single rows, lower `highWater`. Node's reported RSS includes V8 GC headroom — heap usage stays flat, RSS plateaus a few hundred MB.
@@ -544,6 +681,16 @@ Same machine, same data for every tool: macOS x64, 12 cores, 64 GB RAM; Node 22.
 
 Reading 10× more rows did not multiply memory: 100k single file 255 MiB → 1M across 20 parts 324 MiB (the difference is V8 GC headroom, not retained data). Writing 1M rows uses 174 MiB vs 128 MiB for 100k.
 
+**Batch certificates — 1,000 records → 1,000 `.docx`** (44.9 KB template with logo + seal images, 7 fields, 1,000-row `.xlsx` input)
+
+| Tool | Time | Peak RSS | Output |
+|---|---:|---:|---:|
+| **wordfold `renderEach`** (CLI, level 1) | **1.9 s** | **143 MiB** | 67 MB |
+| wordfold `renderEach --level 6` | 3.0 s | 139 MiB | 55 MB |
+| `python-docx` 1.2.0 (per-record open + replace + save) | 47.3 s | 288 MiB | 43 MB |
+
+Compared with python-docx, wordfold is ~25× faster and ~2× lighter here; python-docx's smaller output reflects zipfile's default compression level versus wordfold's level 1 default. The comparison is not about row volume — each certificate is a separate complete file — but about how often the layout is rebuilt. wordfold renders and compresses only the 2–3 placeholder-bearing XML parts per document and copies the already-compressed unchanged entries; python-docx parses the whole package (styles, images, theme) for every record.
+
 Caveats: single machine, single data shape, default settings, no tuning of competitors. `docx` produces a smaller file because it uses compact runs and table styles; wordfold writes each cell with explicit borders and cell properties. mammoth extracts raw text (not table rows), so its numbers show the cost of a full in-memory conversion, not a like-for-like row reader — and the Node build could not finish this 100k-row file at all: V8's default heap is exhausted (`RC=134`); the Python build finished with almost 3.9 GiB RSS. Neither is a row-shaped API; they are included as the popular "just parse the .docx" baseline.
 
 ## Real-world conformance
@@ -555,6 +702,7 @@ Caveats: single machine, single data shape, default settings, no tuning of compe
   - 1 file: a custom style with `w:outlineLvl` 0 (or a paragraph-level `w:outlineLvl`) is reported as a heading by wordfold; python-docx only recognises styles named "Heading N".
   - 1 file: external DTD entity (`&testent;` pointing at a URL) is kept as the literal text `&testent;` by wordfold — no external fetch, no XXE; python-docx truncated the text at that point.
 - **Real Word**: files written by wordfold open in Microsoft Word 16.114 (macOS) with no repair prompt and no "Compatibility Mode" banner (`compatSetting compatibilityMode=15`); headings, table borders, repeated header rows, Chinese text, line breaks and tabs render correctly.
+- **Batch certificates in real Word**: `test/fixtures/certificate-template.docx` (python-docx-authored: A4 landscape, double gold page border, 720×150 logo PNG, 280×280 seal PNG, red title, red bold name, red 24 pt award, borderless 2×2 signature table with `${teacher}` / `${date}` / `${issuer}` inside cells, header and footer with `${cert_no}`) rendered through `renderEach()` for 3 winners opens in Word 16.114 with no repair prompt and no Compatibility Mode banner (1 page, 122 characters), with the border, logo, red title, red name, award, seal and signature table exactly as designed; LibreOffice 25.2 converts the same file to a 1-page PDF, and python-docx reads back page size 29.7×21 cm, 2.2/1.6 cm margins, 2 inline images (7.2 cm and 2.9 cm), header/footer text and the table cells. `test/fixtures/winners-libreoffice.xlsx` (a workbook saved by LibreOffice) is read with its Chinese date format intact (`2026年12月20日`).
 - **Template fidelity in real Word**: `test/fixtures/invoice-template.docx` (python-docx-authored: A4 with 2 cm margins, Microsoft YaHei body font, a custom table with a horizontally merged title row, shaded header row, shaded and 480-twip-tall data row, bold first cell, right-aligned price, red body run, header and footer with placeholders) rendered with 2 records and `vars` opens in Word 16.114 / LibreOffice 25.2 / python-docx 1.2.0 with all of that intact: the merged title row and summary row stay, the data row repeats with its shading, height, bold and alignment, header/footer placeholders are filled, the red run keeps its colour, and every package part without a placeholder is byte-identical to the template. `test/fidelity.test.js` asserts each of these properties.
 - **LibreOffice 25.2**: opens wordfold parts and merged documents; `soffice --convert-to txt` of a merged 3-part set returns exactly 1,050 data rows in order.
 - **Writer correctness**: every zip entry uses a standard local header (no data descriptors); 1,000,000-row set round-trips through `importSet` with 0 mismatches, cross-read in LibreOffice and the merged file is re-read by wordfold.
@@ -567,22 +715,27 @@ src/
   reader.js     readBlocks, readRows, readParagraphs, listTables, materialize (streaming XML tokenizer)
   set.js        writeSet, importSet, verifySet, locateRow, loadManifest, mergeSet, sha256File
   template.js   compileRow, renderTemplate (streaming template row loop, in-place scalars in body/headers/footers, split-run repair)
+  batch.js      renderEach (one complete .docx per record: template compiled once, file naming, manifest, strict/skipErrors)
+  xlsx.js       openXlsxTable, readWorkbookInfo (streaming worksheet reader: shared/inline strings, dates, sheet selection)
   sniff.js      detectFormat (magic bytes + zip/rels/ODF classification) and error messages
   zip.js        ZipWriter, scanZip, readZipEntryText (streaming, standard headers)
   xml.js        escapeXml, decodeXml, decodeText, getAttr
   csv.js        parseCsv
   index.js      public exports
-bin/wordfold.js CLI: split, render, read, tables, merge, verify
-test/           unit, real-world fixtures, CLI and fidelity tests (node --test)
+bin/wordfold.js CLI: split, render, render-each, read, tables, merge, verify
+test/           unit, real-world fixtures, CLI, fidelity, batch and xlsx tests (node --test)
 bench/bench.js  N-row write/verify/import/merge benchmark
 bench/render.js N-record template row loop benchmark
+bench/batch.js  N-record one-document-per-record batch benchmark
 ```
 
-## Honest limitations (v0.3)
+## Honest limitations (v0.4)
 
 - **wordfold's own writer is values only.** `writeTableDoc` / `writeSet` emit plain paragraphs, headings (`Heading1`–`Heading6`, `Title`), page breaks and bordered tables — no images, headers/footers, footnotes, comments, lists/numbering, hyperlinks, TOC fields, colours, column widths, merged cells or custom styles. If the document has a designed look, start from a template and use `renderTemplate()`: everything you drew is kept, and only placeholder text is replaced (plain text only — no images, rich text or formulas chosen by the data).
 - **Merging is wordfold-only.** `mergeSet` concatenates the bodies of parts written by wordfold (which share one `styles.xml`). It does not reconcile numbering, styles or media of arbitrary Word files. Merging documents from different sources is a different problem (altChunk, style remapping, rId collisions) and is out of scope.
 - **Template rendering is deliberately small.** `renderTemplate()` repeats **one** table row per document (pick it with `row`, mark it with `${#rows}`, or let the most-placeholder row win). No conditionals, nested loops, filters, computed totals or expressions — `${field}` and dotted paths only. Placeholders are matched inside `<w:t>` text runs, so values live in field codes (`w:instrText`), alt text, comments or attribute values are not touched. A prototype row with vertical merges (`w:vMerge`) is rejected; horizontal merges (`w:gridSpan`) are cloned fine. Template + split into parts is not wired together yet: `renderTemplate()` writes a single `.docx` (keep it under Word's 32 MB text limit; for 1M rows use `writeSet`, or render chunk by chunk yourself), and `mergeSet` cannot merge template outputs that carry different headers/footers/images.
+- **Batch rendering (`renderEach`) is one template, one document per record.** No per-record PDF/printing and no multi-template jobs; it does not merge the outputs (`mergeSet` only merges wordfold row sets). Template entries are held in memory for the duration of the call — memory is O(template size + one record), independent of the record count, but a template carrying very large embedded media raises that baseline. `strict` treats empty/whitespace cells as missing (a blank Excel cell is not a filled placeholder); there is no way to say "blank is OK for this field" other than turning `strict` off. Existing files are overwritten by default, and a failed strict run removes only what that call wrote. `manifest.json` in `outDir` is overwritten when present (the previous manifest is replaced).
+- **Excel reading is table reading, not a spreadsheet engine.** One worksheet per call (`sheet`), first non-blank row as header, string results only: formulas are not evaluated (cached value or `""`), merged cells are ignored, only date/time number formats are interpreted (currency/percent/fraction formats return the raw number), `.xls`/`.xlsb`/`.ods` are rejected. Shared strings and cell styles are loaded whole (bounded by the workbook's shared-string table, normally small); the worksheet itself streams row by row.
 - **Reading flattens structure.** Cells become strings (newlines for paragraphs/breaks), nested tables are flattened, images/objects are ignored, text boxes and `mc:AlternateContent` are skipped. There is no cell formatting, no merged-cell geometry, no section/header/footer access, no revision tracking metadata.
 - **Heading detection has a heuristic.** Styles with an outline level (or paragraph-level outline levels, common on cover pages) are reported as headings even if the style is not called "Heading N". Pass your own filter over `style` if that is not what you want.
 - **Single part must stay under 4 GB** (32-bit zip, no Zip64) and under Word's own 512 MB / 32 MB-text limits. Keep parts at ~50k rows (a few MB of text) for Word to open comfortably; that is the point of `writeSet`.
@@ -594,10 +747,11 @@ bench/render.js N-record template row loop benchmark
 
 ```bash
 npm install          # fflate only
-npm test             # 56 tests, no test framework beyond node:test
+npm test             # 70 tests, no test framework beyond node:test
 node bench/bench.js 100000 50000   # write 100k rows as 2 parts, verify, import, merge, read
 node bench/bench.js 1000000 50000  # 1M rows as 20 parts
 node bench/render.js 100000        # render a template with 100k records, verify every row
+node bench/batch.js 1000           # render one .docx per record (1,000 documents), verify each
 ```
 
 Fixtures in `test/fixtures/` were produced by `python-docx` 1.2.0 and LibreOffice 25.2 (HTML → docx). The corpus differential run against Apache POI test-data is described above; the POI files are not vendored.

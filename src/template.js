@@ -240,7 +240,7 @@ export function compileRow(xml) {
 }
 
 /** Render a slot value into the inside of a `<w:t xml:space="preserve">` element. */
-function slotXml(value) {
+export function slotXml(value) {
   return escapeXml(value)
     .replace(/\r\n|\r|\n/g, '</w:t><w:br/><w:t xml:space="preserve">')
     .replace(/\t/g, '</w:t><w:tab/><w:t xml:space="preserve">');
@@ -258,7 +258,7 @@ function dottedLookup(obj, field) {
   return value;
 }
 
-function lookupField(record, field, columnIndex) {
+export function lookupField(record, field, columnIndex) {
   if (Array.isArray(record)) {
     if (columnIndex) {
       const i = columnIndex.get(field);
@@ -273,13 +273,13 @@ function lookupField(record, field, columnIndex) {
   );
 }
 
-function lookupVar(vars, field) {
+export function lookupVar(vars, field) {
   if (!vars || typeof vars !== 'object') return undefined;
   if (Array.isArray(vars)) return /^\d+$/.test(field) ? vars[Number(field)] : undefined;
   return dottedLookup(vars, field);
 }
 
-function valueToString(value) {
+export function valueToString(value) {
   if (value instanceof Date) return value.toISOString();
   if (typeof value === 'object') return JSON.stringify(value);
   return String(value);

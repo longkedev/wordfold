@@ -82,6 +82,11 @@ function crc32Update(crc, data) {
   return (c ^ 0xffffffff) >>> 0;
 }
 
+/** CRC-32 of a whole buffer (used when pre-compressing entries for many outputs). */
+export function crc32(data) {
+  return crc32Update(0, data);
+}
+
 function dosDateTime(d) {
   const year = Math.max(1980, d.getFullYear());
   const time = ((d.getHours() & 0x1f) << 11) | ((d.getMinutes() & 0x3f) << 5) | ((d.getSeconds() >> 1) & 0x1f);
@@ -195,6 +200,44 @@ export class ZipWriter {
   writeText(name, text) {
     const push = this.beginEntry(name);
     push(text, true);
+  }
+
+  /**
+   * Write one entry from bytes that are already compressed (method 8) or stored (method 0).
+   * No deflate object is allocated; used when the same entry is copied into many archives.
+   *
+   * @param {string} name
+   * @param {{ data: Uint8Array, method?: number, crc: number, csize?: number, usize?: number }} raw
+   */
+  writeRaw(name, raw) {
+    if (this.active) throw new Error(`entry "${this.active.entry.name}" is still open`);
+    if (this.closed) throw new Error('zip writer is closed');
+    const data = Buffer.isBuffer(raw.data) ? raw.data : Buffer.from(raw.data);
+    const method = raw.method ?? 8;
+    const usize = raw.usize ?? data.length;
+    const csize = raw.csize ?? data.length;
+    const nameBytes = Buffer.from(name, 'utf8');
+    const flags = /[^\x00-\x7f]/.test(name) ? 0x0800 : 0;
+    const offset = this.bytes;
+    if (csize > 0xffffffff || usize > 0xffffffff || offset > 0xffffffff) {
+      throw new Error('wordfold: a zip entry exceeded the 4 GB zip limit (zip64 is not supported)');
+    }
+    const header = Buffer.alloc(30);
+    header.writeUInt32LE(0x04034b50, 0);
+    header.writeUInt16LE(20, 4);
+    header.writeUInt16LE(flags, 6);
+    header.writeUInt16LE(method, 8);
+    header.writeUInt16LE(this.time, 10);
+    header.writeUInt16LE(this.date, 12);
+    header.writeUInt32LE(raw.crc >>> 0, 14);
+    header.writeUInt32LE(csize >>> 0, 18);
+    header.writeUInt32LE(usize >>> 0, 22);
+    header.writeUInt16LE(nameBytes.length, 26);
+    header.writeUInt16LE(0, 28);
+    this.#write(header);
+    this.#write(nameBytes);
+    this.#write(data);
+    this.entries.push({ name, nameBytes, flags, method, offset, crc: raw.crc >>> 0, csize, usize, time: this.time, date: this.date });
   }
 
   /** Finish the archive and close the file descriptor. */
