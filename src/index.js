@@ -1,4 +1,4 @@
-export { readBlocks, readRows, readParagraphs, listTables, materialize, assertSupported, resolveMainEntry } from './reader.js';
+export { readBlocks, readRows, readParagraphs, listTables, materialize, assertSupported, resolveMainEntry, listRelatedParts } from './reader.js';
 export { writeDocx, writeTableDoc, DocxWriter, VERSION } from './writer.js';
 export { writeSet, importSet, verifySet, locateRow, loadManifest, mergeSet, sha256File } from './set.js';
 export { renderTemplate, compileRow } from './template.js';

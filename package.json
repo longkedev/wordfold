@@ -1,7 +1,7 @@
 {
   "name": "wordfold",
-  "version": "0.2.0",
-  "description": "Bounded-memory docx streaming reader/writer with template row loops, automatic part splitting, manifest and lossless merge.",
+  "version": "0.3.0",
+  "description": "Bounded-memory docx streaming reader/writer with format-preserving template rendering, automatic part splitting, manifest and lossless merge.",
   "type": "module",
   "main": "./src/index.js",
   "exports": {

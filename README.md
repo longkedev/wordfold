@@ -1,6 +1,6 @@
 # wordfold
 
-Bounded-memory **.docx streaming** for Node.js: write huge Word documents (hundreds of thousands of table rows) without the process growing, read any `.docx` back as a stream of paragraphs and table rows, **render a Word template by repeating one placeholder table row per dataset record**, **split** a large document set into parts with a manifest, and **merge** the parts back — all with flat memory.
+Bounded-memory **.docx streaming** for Node.js: write huge Word documents (hundreds of thousands of table rows) without the process growing, read any `.docx` back as a stream of paragraphs and table rows, **render a designed Word template with format fidelity** (clone the placeholder table row per dataset record, fill `${field}` scalars in body, headers and footers in place, copy every other package part byte-for-byte), **split** a large document set into parts with a manifest, and **merge** the parts back — all with flat memory.
 
 > The pain it targets: generating / importing very large Word reports without OOM, and without a human manually cutting the data into several `.docx` files and stitching them back together.
 >
@@ -26,7 +26,7 @@ And every mainstream generator/reader is an in-memory document tree:
 
 `wordfold` does not build a document tree. It serializes rows straight into the deflated `word/document.xml` entry and parses `word/document.xml` as a stream. A part is therefore bounded by how much text it holds — which is why **automatic splitting** and **lossless merge** are part of the library, not an afterthought.
 
-Template engines for Word (`docxtemplater`, `python-docx-template`, PHPWord `cloneRow`, docx-templates) loop a table row by cloning its `<w:tr>` — the only way Word can repeat records in a table. They do it **in memory** (whole document parsed or cloned) and usually need the row count up front. `renderTemplate()` takes the same idea but streams the template: one prototype row is compiled once, records are pulled lazily from any iterable/async iterable, and every other package part (styles, headers, footers, images, theme) is copied through untouched.
+Template engines for Word (`docxtemplater`, `python-docx-template`, PHPWord `cloneRow`, docx-templates) loop a table row by cloning its `<w:tr>` — the only way Word can repeat records in a table. They do it **in memory** (whole document parsed or cloned) and usually need the row count up front. `renderTemplate()` takes the same idea but streams the template: one prototype row is compiled once, records are pulled lazily from any iterable/async iterable, and the layout is never rebuilt — only `<w:t>` text is edited in place, while every other package part (styles, headers/footers, images, theme) is copied through untouched. Placeholders outside the loop row — body text, title/summary rows, headers, footers — are filled from `vars` without leaving the template.
 
 ## Install
 
@@ -352,41 +352,58 @@ await sha256File('./part-0001.docx');
 
 `ZipWriter` and `scanZip` are the same streaming zip primitives used internally (standard local headers with patched CRC/sizes — no bit-3 data descriptors, so Word/LibreOffice accept every entry).
 
-### 6. Render a Word template: repeat one table row per record
+### 6. Render a Word template — format fidelity first
 
-Design the template in Word (or LibreOffice): put a table in it, keep the header row(s) as plain text, and write `${field}` or `{{ field }}` in one row — that is the prototype row:
+Design the document in Word (or LibreOffice, python-docx, …): fonts, colours, merged cells, column widths, cell shading, row heights, headers/footers, images, page setup. Write `${field}` or `{{ field }}` where data belongs. wordfold edits **text in place**: it never rebuilds the layout, so the output looks like the template.
 
-| Name | Qty | Price |
+| Placeholder location | Filled from | Effect |
 |---|---|---|
-| `${name}` | `${qty}` | `{{ price }}` |
+| one table row (the **prototype row**) | each record in turn | that row is cloned once per record |
+| everywhere else — paragraphs, title/summary rows, non-looping tables — and in **headers, footers, footnotes, endnotes** | `vars[field]` | replaced in place, once |
 
 ```js
 import { renderTemplate } from 'wordfold';
 
 const result = await renderTemplate('./invoice-template.docx', records, {
   out: './invoice.docx',
-  table: 0,      // optional; default is the first table row with a placeholder
-  strict: false, // true -> throw when a record lacks a field
+  vars: { customer: 'ACME Ltd', period: '2026-12', total: '1,230.00' }, // document-level scalars
+  // row: 2,       // optional: 0-based row index in the table (header row = 0)
+  // table: 0,     // optional: default = the table that has a placeholder row
+  // strict: true, // unknown placeholders / missing record fields throw instead of staying literal
 });
-// result.rows === how many rows were emitted
+// result.rows         -> cloned rows emitted
+// result.placeholders -> fields used in the prototype row
+// result.vars         -> scalar fields filled outside the loop row
+// result.parts        -> package parts that were edited (main document + headers/footers/…)
 ```
 
 ```bash
-wordfold render invoice-template.docx orders.csv --out invoice.docx
-wordfold render invoice-template.docx data.jsonl --out invoice.docx --table 0 --strict
+wordfold render invoice-template.docx orders.csv --out invoice.docx \
+  --vars '{"customer":"ACME Ltd","period":"2026-12","total":"1,230.00"}'
+wordfold render invoice-template.docx --out letter.docx --vars-file vars.json   # no rows: scalars only
 ```
 
-Rules and behaviour:
+**Which row is the prototype row?**
 
-- **The first table row containing a placeholder** (in `table`, if given) is replaced by one cloned row per record; the prototype row itself is not emitted. With an empty dataset the row is simply removed; the header stays. Other rows — before and after — are copied unchanged.
-- **Placeholders may be split across Word runs.** If Word stored `${name}` as `<w:t>${na</w:t>` + `<w:t>me}</w:t>` (it does this when part of the text has different formatting, spell-check marks, etc.), wordfold joins the text of a paragraph/cell, replaces the token, and puts the value in the run where the placeholder starts (so that run's formatting is kept). Placeholders never span cells or paragraphs.
-- **Everything else in the template is copied byte-for-byte**: `styles.xml`, header/footer parts, images, theme, numbering, settings. If your template opens without "Compatibility Mode" in Word, output does too.
-- **Field lookup**: record properties (`name`), dotted paths (`user.address.city`), or column indices when records are arrays and `columns: ['name', 'qty', …]` is given. Missing / `null` fields render as `""` unless `strict: true` (then `ERR_TEMPLATE_MISSING_FIELD`). Values are converted with `String()` (`Date` → ISO, other objects → JSON).
-- **Values are plain text**: XML-escaped; `\n` becomes `<w:br/>`, `\t` becomes `<w:tab/>`.
-- **Errors**: `ERR_NO_TEMPLATE_ROW` when no row has a placeholder (message names the table if `table` was set), `ERR_TEMPLATE_MISSING_FIELD` in strict mode, `ERR_TEMPLATE_ROW` for a truncated document part. On any error the output file is removed and no temporary files are left.
-- **Bounded memory**: the template's `document.xml` is scanned once in 32 KB chunks holding at most one row; rendered rows are pulled lazily and flushed through a ~1 MB output window. 100,000 records × 6 columns render in **1.7 s / 196 MiB** (peak RSS, single output) with 0 mismatches on read-back — see `bench/render.js`.
+1. an explicit `row` option (0-based among all rows of `table`, header included), otherwise
+2. a row containing `${#rows}` or `{{#rows}}` — the marker is stripped from the output, otherwise
+3. the placeholder row with the **most distinct fields** (first row wins a tie).
 
-Compared with PHPWord's `cloneRow()`: no need to know the row count up front, no `${field#1}…${field#N}` second pass, no whole-document string in memory, and it works on any table row regardless of how Word split the runs. Compared with docxtemplater / python-docx-template: only table-row loops — no conditionals, nested loops or filters (see limitations).
+Rule 3 means an invoice whose title row reads `明细表 ${period}` and whose summary row reads `合计 ${total}` loops the real data row (`${name}`, `${qty}`, `${price}`, `${note}`) instead of a title row. If two rows tie on field count, mark the one you mean with `${#rows}`. Rows with a vertical merge (`w:vMerge`) are rejected with `ERR_TEMPLATE_MERGED_ROW` rather than cloned into a broken layout.
+
+**What "fidelity" means here — and what is guaranteed**
+
+- **Parts with no placeholder are copied byte-for-byte**: `styles.xml`, theme, numbering, images, fonts, `settings.xml`, custom XML. The output inherits the template's page setup, compatibility mode and document properties.
+- **In edited parts only `<w:t>` text changes.** Table properties (`w:tblPr`, borders, `w:tblStyle`, `w:tblGrid` column widths), section properties (`w:sectPr`), row properties (`w:trPr` — heights, repeated-header), cell properties (`w:tcPr` — widths, shading, vertical alignment, `gridSpan`) and run properties (`w:rPr` — font, size, colour, bold, italic) are untouched. A cloned row is the prototype row XML with its placeholders swapped, so whatever the designer styled on that row repeats for every record.
+- **Placeholders split across Word runs** (`<w:t>${na</w:t>` + `<w:t>me}</w:t>`, which Word does for spell-check marks or partial formatting) are joined per paragraph/cell and the value is written into the run where the placeholder starts, keeping that run's formatting. A placeholder never spans cells or paragraphs.
+- **Headers, footers, footnotes and endnotes** are edited in place the same way (located through the main part's `.rels`), so `${customer}` in a header or `${total}` in a footer is filled from `vars` without touching their layout.
+- **Unresolved placeholders stay literal** (`${unknown}` remains `${unknown}`), so documents that legitimately contain `${…}` text survive untouched; `strict: true` turns them into `ERR_TEMPLATE_MISSING_VAR` (scalar) or `ERR_TEMPLATE_MISSING_FIELD` (record).
+- **Values are plain text** (XML-escaped); `\n` becomes `<w:br/>`, `\t` becomes `<w:tab/>`. Record lookup supports properties, dotted paths (`user.address.city`) and column names when records are arrays with `columns`; inside the prototype row a missing record field falls back to `vars` (so `${period}` can sit in a loop row), then `""`. Scalars only read `vars`.
+- **Bounded memory**: the template is streamed in 32 KB chunks — pass 0 finds the prototype row, pass 1 transforms each edited part (holding at most one row or paragraph plus a ~1 MB output window), pass 2 copies the package. 100,000 records × 6 columns: **1.8 s / 197 MiB** peak RSS, 0 mismatches on read-back (`bench/render.js`).
+- **Errors** (output file removed, no temp files left): `ERR_NO_TEMPLATE_ROW`, `ERR_TEMPLATE_MISSING_FIELD`, `ERR_TEMPLATE_MISSING_VAR`, `ERR_TEMPLATE_MERGED_ROW`, `ERR_TEMPLATE_ROW` (truncated part), `ERR_TEMPLATE_RECORD`, and `ERR_NO_TEMPLATE_ROW` when neither a loop row nor any scalar placeholder resolves.
+- **Page numbers**: a footer should use Word's own `PAGE` / `NUMPAGES` fields, which pass through untouched. `${page}` is just a scalar: it is only filled if you put `page` in `vars`.
+
+Compared with PHPWord's `cloneRow()`: no row count up front, no `${field#1}…${field#N}` second pass, no whole-document string in memory, it works on any table row regardless of how Word split the runs, and scalars in headers/footers/summary rows are filled too. Compared with docxtemplater / python-docx-template: one loop row per document and no conditionals, nested loops, filters or per-cell rich values (see limitations).
 
 ### 7. Errors and unsupported formats
 
@@ -421,9 +438,12 @@ wordfold split <input.csv|input.jsonl> [options]
   --format csv|jsonl        force input format (default: by extension)
   --level N                 deflate level 0–9 (default 1)
 
-wordfold render <template.docx> <data.csv|data.jsonl> --out <file.docx> [options]
-  --table N                 table holding the placeholder row (default: first table with one)
-  --strict                  fail when a record lacks a field (default: "")
+wordfold render <template.docx> [data.csv|data.jsonl] --out <file.docx> [options]
+  --table N                 table holding the prototype row (default: the table that has one)
+  --row N                   0-based row index in that table (header row = 0); overrides auto-selection
+  --vars JSON               scalar values for ${field} outside the loop row (body, headers, footers)
+  --vars-file file          read the vars JSON object from a file
+  --strict                  fail on unknown placeholders / missing record fields (default: leave literal / "")
   --delimiter C             CSV delimiter (default "," or tab for .tsv)
   --format csv|jsonl        force input format (default: by extension)
   --level N                 deflate level 0–9 (default 1)
@@ -535,6 +555,7 @@ Caveats: single machine, single data shape, default settings, no tuning of compe
   - 1 file: a custom style with `w:outlineLvl` 0 (or a paragraph-level `w:outlineLvl`) is reported as a heading by wordfold; python-docx only recognises styles named "Heading N".
   - 1 file: external DTD entity (`&testent;` pointing at a URL) is kept as the literal text `&testent;` by wordfold — no external fetch, no XXE; python-docx truncated the text at that point.
 - **Real Word**: files written by wordfold open in Microsoft Word 16.114 (macOS) with no repair prompt and no "Compatibility Mode" banner (`compatSetting compatibilityMode=15`); headings, table borders, repeated header rows, Chinese text, line breaks and tabs render correctly.
+- **Template fidelity in real Word**: `test/fixtures/invoice-template.docx` (python-docx-authored: A4 with 2 cm margins, Microsoft YaHei body font, a custom table with a horizontally merged title row, shaded header row, shaded and 480-twip-tall data row, bold first cell, right-aligned price, red body run, header and footer with placeholders) rendered with 2 records and `vars` opens in Word 16.114 / LibreOffice 25.2 / python-docx 1.2.0 with all of that intact: the merged title row and summary row stay, the data row repeats with its shading, height, bold and alignment, header/footer placeholders are filled, the red run keeps its colour, and every package part without a placeholder is byte-identical to the template. `test/fidelity.test.js` asserts each of these properties.
 - **LibreOffice 25.2**: opens wordfold parts and merged documents; `soffice --convert-to txt` of a merged 3-part set returns exactly 1,050 data rows in order.
 - **Writer correctness**: every zip entry uses a standard local header (no data descriptors); 1,000,000-row set round-trips through `importSet` with 0 mismatches, cross-read in LibreOffice and the merged file is re-read by wordfold.
 
@@ -545,23 +566,23 @@ src/
   writer.js     DocxWriter, writeDocx, writeTableDoc (streaming document.xml + package parts)
   reader.js     readBlocks, readRows, readParagraphs, listTables, materialize (streaming XML tokenizer)
   set.js        writeSet, importSet, verifySet, locateRow, loadManifest, mergeSet, sha256File
-  template.js   compileRow, renderTemplate (streaming template row loop with split-run repair)
+  template.js   compileRow, renderTemplate (streaming template row loop, in-place scalars in body/headers/footers, split-run repair)
   sniff.js      detectFormat (magic bytes + zip/rels/ODF classification) and error messages
   zip.js        ZipWriter, scanZip, readZipEntryText (streaming, standard headers)
   xml.js        escapeXml, decodeXml, decodeText, getAttr
   csv.js        parseCsv
   index.js      public exports
 bin/wordfold.js CLI: split, render, read, tables, merge, verify
-test/           unit, real-world fixtures, CLI tests (node --test)
+test/           unit, real-world fixtures, CLI and fidelity tests (node --test)
 bench/bench.js  N-row write/verify/import/merge benchmark
 bench/render.js N-record template row loop benchmark
 ```
 
-## Honest limitations (v0.2)
+## Honest limitations (v0.3)
 
-- **Values only.** wordfold's own writer emits plain paragraphs, headings (`Heading1`–`Heading6`, `Title`), page breaks and bordered tables. No images, headers/footers, footnotes, comments, lists/numbering, hyperlinks, TOC fields, colours, column widths, merged cells, or custom styles in the output. For a designed document use `renderTemplate()` with a template you made in Word: it keeps the template's styles, header/footer and images, but a placeholder only ever becomes plain text (no images, rich text, formulas or formatting chosen by the data).
+- **wordfold's own writer is values only.** `writeTableDoc` / `writeSet` emit plain paragraphs, headings (`Heading1`–`Heading6`, `Title`), page breaks and bordered tables — no images, headers/footers, footnotes, comments, lists/numbering, hyperlinks, TOC fields, colours, column widths, merged cells or custom styles. If the document has a designed look, start from a template and use `renderTemplate()`: everything you drew is kept, and only placeholder text is replaced (plain text only — no images, rich text or formulas chosen by the data).
 - **Merging is wordfold-only.** `mergeSet` concatenates the bodies of parts written by wordfold (which share one `styles.xml`). It does not reconcile numbering, styles or media of arbitrary Word files. Merging documents from different sources is a different problem (altChunk, style remapping, rId collisions) and is out of scope.
-- **Template loops are deliberately small.** `renderTemplate()` repeats **one** table row per document — the first row that contains a placeholder (use `table` to pick a table). No conditionals, nested loops, filters, totals, or placeholders outside the loop row (including headers/footers) — those are left as-is. `mergeSet` cannot merge arbitrary template outputs, and template + split into parts is not wired together yet: `renderTemplate()` writes a single `.docx` (keep it under Word's 32 MB text limit; for 1M rows use `writeSet` or render per chunk yourself). A placeholder is replaced by text only; the output keeps the template's own formatting elsewhere.
+- **Template rendering is deliberately small.** `renderTemplate()` repeats **one** table row per document (pick it with `row`, mark it with `${#rows}`, or let the most-placeholder row win). No conditionals, nested loops, filters, computed totals or expressions — `${field}` and dotted paths only. Placeholders are matched inside `<w:t>` text runs, so values live in field codes (`w:instrText`), alt text, comments or attribute values are not touched. A prototype row with vertical merges (`w:vMerge`) is rejected; horizontal merges (`w:gridSpan`) are cloned fine. Template + split into parts is not wired together yet: `renderTemplate()` writes a single `.docx` (keep it under Word's 32 MB text limit; for 1M rows use `writeSet`, or render chunk by chunk yourself), and `mergeSet` cannot merge template outputs that carry different headers/footers/images.
 - **Reading flattens structure.** Cells become strings (newlines for paragraphs/breaks), nested tables are flattened, images/objects are ignored, text boxes and `mc:AlternateContent` are skipped. There is no cell formatting, no merged-cell geometry, no section/header/footer access, no revision tracking metadata.
 - **Heading detection has a heuristic.** Styles with an outline level (or paragraph-level outline levels, common on cover pages) are reported as headings even if the style is not called "Heading N". Pass your own filter over `style` if that is not what you want.
 - **Single part must stay under 4 GB** (32-bit zip, no Zip64) and under Word's own 512 MB / 32 MB-text limits. Keep parts at ~50k rows (a few MB of text) for Word to open comfortably; that is the point of `writeSet`.
@@ -573,7 +594,7 @@ bench/render.js N-record template row loop benchmark
 
 ```bash
 npm install          # fflate only
-npm test             # 45 tests, no test framework beyond node:test
+npm test             # 56 tests, no test framework beyond node:test
 node bench/bench.js 100000 50000   # write 100k rows as 2 parts, verify, import, merge, read
 node bench/bench.js 1000000 50000  # 1M rows as 20 parts
 node bench/render.js 100000        # render a template with 100k records, verify every row

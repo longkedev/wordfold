@@ -97,6 +97,29 @@ export async function resolveMainEntry(filePath) {
   return 'word/document.xml';
 }
 
+/**
+ * Resolve auxiliary parts related to the main document (headers, footers, footnotes, endnotes)
+ * through the main part's relationships file. Returns normalised package paths in rel order.
+ */
+export async function listRelatedParts(filePath, mainEntry, kinds = ['header', 'footer', 'footnotes', 'endnotes']) {
+  const dir = posix.dirname(mainEntry);
+  let rels = '';
+  try {
+    rels = await readZipEntryText(filePath, posix.join(dir, '_rels', `${basename(mainEntry)}.rels`));
+  } catch {
+    return [];
+  }
+  const wanted = new Set(kinds);
+  const out = [];
+  for (const rel of relTargets(rels)) {
+    const kind = rel.type.split('/').pop();
+    if (!wanted.has(kind) || /^[a-z][a-z0-9+.-]*:/i.test(rel.target)) continue;
+    const resolved = rel.target.startsWith('/') ? normPath(rel.target) : normPath(posix.normalize(posix.join(dir, rel.target)));
+    if (!out.includes(resolved)) out.push(resolved);
+  }
+  return out;
+}
+
 /** Read styles.xml and map styleId -> { name, outline } so headings are recognised. */
 async function loadStyleMap(filePath, mainEntry) {
   const map = new Map();

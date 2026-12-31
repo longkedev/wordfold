@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { createReadStream, existsSync } from 'node:fs';
+import { createReadStream, existsSync, readFileSync } from 'node:fs';
 import { basename, extname, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import {
@@ -139,25 +139,42 @@ async function cmdRender(args) {
   const template = args[0];
   const input = args[1];
   const out = args['--out'];
-  if (!template || !input || !out) {
-    fail('usage: wordfold render <template.docx> <data.csv|data.jsonl> --out <file.docx> [--table N] [--strict] [--delimiter ,]');
+  const hasVars = args['--vars'] !== undefined || args['--vars-file'] !== undefined;
+  if (!template || !out || (!input && !hasVars)) {
+    fail('usage: wordfold render <template.docx> [data.csv|data.jsonl] --out <file.docx> [--row N] [--vars JSON | --vars-file file] [--table N] [--strict] [--delimiter ,]');
   }
   if (!existsSync(template)) fail(`template not found: ${template}`);
-  if (!existsSync(input)) fail(`input not found: ${input}`);
-  const ext = extname(input).toLowerCase();
+  if (input && !existsSync(input)) fail(`input not found: ${input}`);
+  let vars = null;
+  if (hasVars) {
+    try {
+      const text = args['--vars-file'] !== undefined ? readFileSync(resolve(String(args['--vars-file'])), 'utf8') : String(args['--vars'] === true ? '' : args['--vars']);
+      vars = JSON.parse(text);
+    } catch (err) {
+      fail(`cannot parse vars as JSON: ${err.message}`);
+    }
+    if (!vars || typeof vars !== 'object' || Array.isArray(vars)) fail('vars must be a JSON object');
+  }
+  const ext = input ? extname(input).toLowerCase() : '';
   const format = args['--format'] || (ext === '.jsonl' || ext === '.ndjson' ? 'jsonl' : 'csv');
   const table = args['--table'] !== undefined ? Number(args['--table']) : undefined;
   if (table !== undefined && (!Number.isInteger(table) || table < 0)) fail('--table must be a non-negative integer');
+  const row = args['--row'] !== undefined ? Number(args['--row']) : undefined;
+  if (row !== undefined && (!Number.isInteger(row) || row < 0)) fail('--row must be a non-negative integer');
   const options = {
     out: resolve(out),
     table,
+    row,
+    vars,
     strict: args['--strict'] === true,
     level: Number(args['--level'] || 1),
   };
 
   const t0 = Date.now();
   let result;
-  if (format === 'csv') {
+  if (!input) {
+    result = await renderTemplate(template, [], options);
+  } else if (format === 'csv') {
     const delimiter = args['--delimiter'] || (ext === '.tsv' ? '\t' : ',');
     const source = await csvInput(input, delimiter, true);
     if (!source.header) fail('csv input needs a header row (placeholders match column names)');
@@ -169,6 +186,8 @@ async function cmdRender(args) {
   console.log(`rows      : ${result.rows}`);
   console.log(`table     : ${result.table}`);
   console.log(`fields    : ${result.placeholders.join(', ')}`);
+  if (result.vars.length) console.log(`vars      : ${result.vars.join(', ')}`);
+  console.log(`parts     : ${result.parts.join(', ')}`);
   console.log(`bytes     : ${result.bytes}`);
   console.log(`elapsed   : ${seconds}s`);
   console.log(`file      : ${result.file}`);
@@ -283,7 +302,7 @@ switch (command) {
 
 usage:
   wordfold split <input.csv|input.jsonl> [--out dir] [--rows-per-file N] [--title T] [--part-heading "Part {n}"] [--no-header]
-  wordfold render <template.docx> <data.csv|data.jsonl> --out <file.docx> [--table N] [--strict] [--delimiter ,]
+  wordfold render <template.docx> [data.csv|data.jsonl] --out <file.docx> [--row N] [--vars JSON | --vars-file file] [--table N] [--strict] [--delimiter ,]
   wordfold read <file.docx> [--table N] [--limit N] [--text]
   wordfold tables <file.docx>
   wordfold merge <manifest.json> <out.docx> [--no-page-break]
