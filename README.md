@@ -77,9 +77,9 @@ const manifest = await writeSet(rows, {
 
 // Read all parts back as one ordered row stream
 for await (const { index, rowNumber, values, part, fileIndex } of importSet('./out/manifest.json')) {
-  // index   : 0-based global data-row index across all parts
-  // part    : which .docx the row lives in; rowNumber is its in-table row (header = 1)
-  // index   : error receipt? locateRow(manifest, index) -> { part, fileIndex, tableIndex, rowNumber }
+  // index     : 0-based global data-row index across all parts
+  // part      : which .docx the row lives in; rowNumber is its in-table row (header = 1)
+  // locateRow(manifest, index) -> { part, fileIndex, tableIndex, rowNumber }
 }
 
 // Verify sha256 / sizes / row counts / index continuity
@@ -433,7 +433,7 @@ await writeDocx(readBlocks('./old.docx'), { out: './clean.docx' });
 
 ## Benchmark
 
-Same machine, same data for every tool: macOS x64, 12 cores, 64 GB RAM; Node 22.23.4, Python 3.13, `docx` 9.23.0, `mammoth` 1.13.1, `python-docx` 1.2.0. Data shape: 6 columns (`id, user, city, email, amount, note`) with Chinese city names and one unique email per row. Peak RSS is `/usr/bin/time -l` maximum resident set size. Full report: `output/wordfold-compare-2026-12-31.md` (in the workspace where this was built); scripts: `bench/` and the comparison scripts.
+Same machine, same data for every tool: macOS x64, 12 cores, 64 GB RAM; Node 22.23.4, Python 3.13, `docx` 9.23.0, `mammoth` 1.13.1, `python-docx` 1.2.0. Data shape: 6 columns (`id, user, city, email, amount, note`) with Chinese city names and one unique email per row. Peak RSS is `/usr/bin/time -l` maximum resident set size. Full report: `wordfold-compare-2026-12-31.md` and `wordfold-compare-scripts/` (kept in the workspace where this was built, not in this repo).
 
 **Write 100,000 rows (one table)**
 
