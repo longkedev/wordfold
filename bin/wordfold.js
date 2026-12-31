@@ -12,6 +12,7 @@ import {
   readRows,
   listTables,
   parseCsv,
+  renderTemplate,
 } from '../src/index.js';
 
 function parseArgs(argv) {
@@ -120,6 +121,59 @@ async function cmdSplit(args) {
   console.log(`manifest  : ${resolve(outDir, 'manifest.json')}`);
 }
 
+function jsonlRecordsInput(path) {
+  async function* records() {
+    const rl = createInterface({ input: createReadStream(path), crlfDelay: Infinity });
+    for await (const line of rl) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      const value = JSON.parse(trimmed);
+      if (value && typeof value === 'object') yield value;
+      else fail('jsonl records must be objects or arrays');
+    }
+  }
+  return records();
+}
+
+async function cmdRender(args) {
+  const template = args[0];
+  const input = args[1];
+  const out = args['--out'];
+  if (!template || !input || !out) {
+    fail('usage: wordfold render <template.docx> <data.csv|data.jsonl> --out <file.docx> [--table N] [--strict] [--delimiter ,]');
+  }
+  if (!existsSync(template)) fail(`template not found: ${template}`);
+  if (!existsSync(input)) fail(`input not found: ${input}`);
+  const ext = extname(input).toLowerCase();
+  const format = args['--format'] || (ext === '.jsonl' || ext === '.ndjson' ? 'jsonl' : 'csv');
+  const table = args['--table'] !== undefined ? Number(args['--table']) : undefined;
+  if (table !== undefined && (!Number.isInteger(table) || table < 0)) fail('--table must be a non-negative integer');
+  const options = {
+    out: resolve(out),
+    table,
+    strict: args['--strict'] === true,
+    level: Number(args['--level'] || 1),
+  };
+
+  const t0 = Date.now();
+  let result;
+  if (format === 'csv') {
+    const delimiter = args['--delimiter'] || (ext === '.tsv' ? '\t' : ',');
+    const source = await csvInput(input, delimiter, true);
+    if (!source.header) fail('csv input needs a header row (placeholders match column names)');
+    result = await renderTemplate(template, source.rows, { ...options, columns: source.header });
+  } else {
+    result = await renderTemplate(template, jsonlRecordsInput(input), options);
+  }
+  const seconds = ((Date.now() - t0) / 1000).toFixed(2);
+  console.log(`rows      : ${result.rows}`);
+  console.log(`table     : ${result.table}`);
+  console.log(`fields    : ${result.placeholders.join(', ')}`);
+  console.log(`bytes     : ${result.bytes}`);
+  console.log(`elapsed   : ${seconds}s`);
+  console.log(`file      : ${result.file}`);
+}
+
 async function cmdRead(args) {
   const input = args[0];
   if (!input) fail('usage: wordfold read <file.docx> [--table N] [--limit N] [--text]');
@@ -209,6 +263,9 @@ switch (command) {
   case 'split':
     await cmdSplit({ ...flags, 0: rest[0] }).catch((err) => fail(err.message));
     break;
+  case 'render':
+    await cmdRender({ ...flags, 0: rest[0], 1: rest[1] }).catch((err) => fail(err.message));
+    break;
   case 'read':
     await cmdRead({ ...flags, 0: rest[0] }).catch((err) => fail(err.message));
     break;
@@ -226,6 +283,7 @@ switch (command) {
 
 usage:
   wordfold split <input.csv|input.jsonl> [--out dir] [--rows-per-file N] [--title T] [--part-heading "Part {n}"] [--no-header]
+  wordfold render <template.docx> <data.csv|data.jsonl> --out <file.docx> [--table N] [--strict] [--delimiter ,]
   wordfold read <file.docx> [--table N] [--limit N] [--text]
   wordfold tables <file.docx>
   wordfold merge <manifest.json> <out.docx> [--no-page-break]

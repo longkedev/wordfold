@@ -1,6 +1,6 @@
 # wordfold
 
-Bounded-memory **.docx streaming** for Node.js: write huge Word documents (hundreds of thousands of table rows) without the process growing, read any `.docx` back as a stream of paragraphs and table rows, **split** a large document set into parts with a manifest, and **merge** the parts back — all with flat memory.
+Bounded-memory **.docx streaming** for Node.js: write huge Word documents (hundreds of thousands of table rows) without the process growing, read any `.docx` back as a stream of paragraphs and table rows, **render a Word template by repeating one placeholder table row per dataset record**, **split** a large document set into parts with a manifest, and **merge** the parts back — all with flat memory.
 
 > The pain it targets: generating / importing very large Word reports without OOM, and without a human manually cutting the data into several `.docx` files and stitching them back together.
 >
@@ -25,6 +25,8 @@ And every mainstream generator/reader is an in-memory document tree:
 - PHPWord, Apache POI `XWPFDocument`, docx4j: same full-DOM model.
 
 `wordfold` does not build a document tree. It serializes rows straight into the deflated `word/document.xml` entry and parses `word/document.xml` as a stream. A part is therefore bounded by how much text it holds — which is why **automatic splitting** and **lossless merge** are part of the library, not an afterthought.
+
+Template engines for Word (`docxtemplater`, `python-docx-template`, PHPWord `cloneRow`, docx-templates) loop a table row by cloning its `<w:tr>` — the only way Word can repeat records in a table. They do it **in memory** (whole document parsed or cloned) and usually need the row count up front. `renderTemplate()` takes the same idea but streams the template: one prototype row is compiled once, records are pulled lazily from any iterable/async iterable, and every other package part (styles, headers, footers, images, theme) is copied through untouched.
 
 ## Install
 
@@ -89,12 +91,26 @@ const problems = await verifySet('./out/manifest.json'); // [] = consistent
 await mergeSet('./out/manifest.json', './merged.docx');
 ```
 
+```js
+import { renderTemplate } from 'wordfold';
+
+// Your template is a normal .docx: one table row contains ${name} / {{ qty }} placeholders.
+// That row is repeated for every record; the template's styles, header/footer and images stay.
+const summary = await renderTemplate('./invoice-template.docx', records, {
+  out: './invoice.docx',
+  // table: 0,        // optional: only use table 0
+  // strict: true,    // throw ERR_TEMPLATE_MISSING_FIELD instead of writing "" for a missing field
+});
+// summary: { rows, placeholders, table, bytes, sha256, file }
+```
+
 ```bash
 wordfold split big.csv --out ./out --rows-per-file 50000 --title "Q4 report"
 wordfold verify ./out/manifest.json
 wordfold tables ./out/part-0001.docx
 wordfold read ./out/part-0001.docx --table 0 --limit 5
 wordfold merge ./out/manifest.json ./merged.docx
+wordfold render invoice-template.docx orders.csv --out invoice.docx
 ```
 
 ## Usage
@@ -336,7 +352,43 @@ await sha256File('./part-0001.docx');
 
 `ZipWriter` and `scanZip` are the same streaming zip primitives used internally (standard local headers with patched CRC/sizes — no bit-3 data descriptors, so Word/LibreOffice accept every entry).
 
-### 6. Errors and unsupported formats
+### 6. Render a Word template: repeat one table row per record
+
+Design the template in Word (or LibreOffice): put a table in it, keep the header row(s) as plain text, and write `${field}` or `{{ field }}` in one row — that is the prototype row:
+
+| Name | Qty | Price |
+|---|---|---|
+| `${name}` | `${qty}` | `{{ price }}` |
+
+```js
+import { renderTemplate } from 'wordfold';
+
+const result = await renderTemplate('./invoice-template.docx', records, {
+  out: './invoice.docx',
+  table: 0,      // optional; default is the first table row with a placeholder
+  strict: false, // true -> throw when a record lacks a field
+});
+// result.rows === how many rows were emitted
+```
+
+```bash
+wordfold render invoice-template.docx orders.csv --out invoice.docx
+wordfold render invoice-template.docx data.jsonl --out invoice.docx --table 0 --strict
+```
+
+Rules and behaviour:
+
+- **The first table row containing a placeholder** (in `table`, if given) is replaced by one cloned row per record; the prototype row itself is not emitted. With an empty dataset the row is simply removed; the header stays. Other rows — before and after — are copied unchanged.
+- **Placeholders may be split across Word runs.** If Word stored `${name}` as `<w:t>${na</w:t>` + `<w:t>me}</w:t>` (it does this when part of the text has different formatting, spell-check marks, etc.), wordfold joins the text of a paragraph/cell, replaces the token, and puts the value in the run where the placeholder starts (so that run's formatting is kept). Placeholders never span cells or paragraphs.
+- **Everything else in the template is copied byte-for-byte**: `styles.xml`, header/footer parts, images, theme, numbering, settings. If your template opens without "Compatibility Mode" in Word, output does too.
+- **Field lookup**: record properties (`name`), dotted paths (`user.address.city`), or column indices when records are arrays and `columns: ['name', 'qty', …]` is given. Missing / `null` fields render as `""` unless `strict: true` (then `ERR_TEMPLATE_MISSING_FIELD`). Values are converted with `String()` (`Date` → ISO, other objects → JSON).
+- **Values are plain text**: XML-escaped; `\n` becomes `<w:br/>`, `\t` becomes `<w:tab/>`.
+- **Errors**: `ERR_NO_TEMPLATE_ROW` when no row has a placeholder (message names the table if `table` was set), `ERR_TEMPLATE_MISSING_FIELD` in strict mode, `ERR_TEMPLATE_ROW` for a truncated document part. On any error the output file is removed and no temporary files are left.
+- **Bounded memory**: the template's `document.xml` is scanned once in 32 KB chunks holding at most one row; rendered rows are pulled lazily and flushed through a ~1 MB output window. 100,000 records × 6 columns render in **1.7 s / 196 MiB** (peak RSS, single output) with 0 mismatches on read-back — see `bench/render.js`.
+
+Compared with PHPWord's `cloneRow()`: no need to know the row count up front, no `${field#1}…${field#N}` second pass, no whole-document string in memory, and it works on any table row regardless of how Word split the runs. Compared with docxtemplater / python-docx-template: only table-row loops — no conditionals, nested loops or filters (see limitations).
+
+### 7. Errors and unsupported formats
 
 Reading never trusts the file extension. `detectFormat()` sniffs magic bytes, and zip packages are classified through their contents (`_rels/.rels` target, `[Content_Types]`, ODF `mimetype`):
 
@@ -365,6 +417,13 @@ wordfold split <input.csv|input.jsonl> [options]
   --prefix P                file prefix (default "part-")
   --columns N               fixed column count
   --no-header               CSV has no header row (JSONL always uses object keys as header)
+  --delimiter C             CSV delimiter (default "," or tab for .tsv)
+  --format csv|jsonl        force input format (default: by extension)
+  --level N                 deflate level 0–9 (default 1)
+
+wordfold render <template.docx> <data.csv|data.jsonl> --out <file.docx> [options]
+  --table N                 table holding the placeholder row (default: first table with one)
+  --strict                  fail when a record lacks a field (default: "")
   --delimiter C             CSV delimiter (default "," or tab for .tsv)
   --format csv|jsonl        force input format (default: by extension)
   --level N                 deflate level 0–9 (default 1)
@@ -486,20 +545,23 @@ src/
   writer.js     DocxWriter, writeDocx, writeTableDoc (streaming document.xml + package parts)
   reader.js     readBlocks, readRows, readParagraphs, listTables, materialize (streaming XML tokenizer)
   set.js        writeSet, importSet, verifySet, locateRow, loadManifest, mergeSet, sha256File
+  template.js   compileRow, renderTemplate (streaming template row loop with split-run repair)
   sniff.js      detectFormat (magic bytes + zip/rels/ODF classification) and error messages
   zip.js        ZipWriter, scanZip, readZipEntryText (streaming, standard headers)
   xml.js        escapeXml, decodeXml, decodeText, getAttr
   csv.js        parseCsv
   index.js      public exports
-bin/wordfold.js CLI: split, read, tables, merge, verify
+bin/wordfold.js CLI: split, render, read, tables, merge, verify
 test/           unit, real-world fixtures, CLI tests (node --test)
 bench/bench.js  N-row write/verify/import/merge benchmark
+bench/render.js N-record template row loop benchmark
 ```
 
-## Honest limitations (v0.1)
+## Honest limitations (v0.2)
 
-- **Values only.** wordfold writes plain paragraphs, headings (`Heading1`–`Heading6`, `Title`), page breaks and bordered tables. No images, headers/footers, footnotes, comments, lists/numbering, hyperlinks, TOC fields, colours, column widths, merged cells, or custom styles in the output. If you need rich layout, generate the data as a wordfold table or use a template engine — wordfold is for moving data, not for typography.
+- **Values only.** wordfold's own writer emits plain paragraphs, headings (`Heading1`–`Heading6`, `Title`), page breaks and bordered tables. No images, headers/footers, footnotes, comments, lists/numbering, hyperlinks, TOC fields, colours, column widths, merged cells, or custom styles in the output. For a designed document use `renderTemplate()` with a template you made in Word: it keeps the template's styles, header/footer and images, but a placeholder only ever becomes plain text (no images, rich text, formulas or formatting chosen by the data).
 - **Merging is wordfold-only.** `mergeSet` concatenates the bodies of parts written by wordfold (which share one `styles.xml`). It does not reconcile numbering, styles or media of arbitrary Word files. Merging documents from different sources is a different problem (altChunk, style remapping, rId collisions) and is out of scope.
+- **Template loops are deliberately small.** `renderTemplate()` repeats **one** table row per document — the first row that contains a placeholder (use `table` to pick a table). No conditionals, nested loops, filters, totals, or placeholders outside the loop row (including headers/footers) — those are left as-is. `mergeSet` cannot merge arbitrary template outputs, and template + split into parts is not wired together yet: `renderTemplate()` writes a single `.docx` (keep it under Word's 32 MB text limit; for 1M rows use `writeSet` or render per chunk yourself). A placeholder is replaced by text only; the output keeps the template's own formatting elsewhere.
 - **Reading flattens structure.** Cells become strings (newlines for paragraphs/breaks), nested tables are flattened, images/objects are ignored, text boxes and `mc:AlternateContent` are skipped. There is no cell formatting, no merged-cell geometry, no section/header/footer access, no revision tracking metadata.
 - **Heading detection has a heuristic.** Styles with an outline level (or paragraph-level outline levels, common on cover pages) are reported as headings even if the style is not called "Heading N". Pass your own filter over `style` if that is not what you want.
 - **Single part must stay under 4 GB** (32-bit zip, no Zip64) and under Word's own 512 MB / 32 MB-text limits. Keep parts at ~50k rows (a few MB of text) for Word to open comfortably; that is the point of `writeSet`.
@@ -511,9 +573,10 @@ bench/bench.js  N-row write/verify/import/merge benchmark
 
 ```bash
 npm install          # fflate only
-npm test             # 33 tests, no test framework beyond node:test
+npm test             # 45 tests, no test framework beyond node:test
 node bench/bench.js 100000 50000   # write 100k rows as 2 parts, verify, import, merge, read
 node bench/bench.js 1000000 50000  # 1M rows as 20 parts
+node bench/render.js 100000        # render a template with 100k records, verify every row
 ```
 
 Fixtures in `test/fixtures/` were produced by `python-docx` 1.2.0 and LibreOffice 25.2 (HTML → docx). The corpus differential run against Apache POI test-data is described above; the POI files are not vendored.
