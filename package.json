@@ -1,0 +1,42 @@
+{
+  "name": "wordfold",
+  "version": "0.1.0",
+  "description": "Bounded-memory docx streaming reader/writer with automatic part splitting, manifest, and lossless merge.",
+  "type": "module",
+  "main": "./src/index.js",
+  "exports": {
+    ".": "./src/index.js"
+  },
+  "bin": {
+    "wordfold": "./bin/wordfold.js"
+  },
+  "files": [
+    "src",
+    "bin",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "bench": "node bench/bench.js"
+  },
+  "keywords": [
+    "docx",
+    "word",
+    "streaming",
+    "split",
+    "merge",
+    "memory",
+    "ooxml",
+    "wordml",
+    "docxtemplater",
+    "python-docx"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "fflate": "^0.8.4"
+  }
+}
